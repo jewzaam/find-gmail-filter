@@ -31,7 +31,10 @@ def run_gws(resource_args: list[str], params: dict[str, Any]) -> dict[str, Any]:
     """Run a gws API call and return the parsed JSON response."""
     command = ["gws", *resource_args, "--params", json.dumps(params)]
     logger.debug(f"Running: {command}")
-    completed = subprocess.run(command, capture_output=True, text=True)
+    try:
+        completed = subprocess.run(command, capture_output=True, text=True)
+    except OSError as exc:
+        raise GwsError(f"cannot run gws (is it installed and on PATH?): {exc}")
     if completed.returncode != 0:
         raise GwsError(
             f"{' '.join(resource_args)} failed (exit {completed.returncode}): "
@@ -188,6 +191,14 @@ def message_matches(message_id: str, query: str) -> bool:
     return bool(response.get("messages"))
 
 
+def filter_matches(message_id: str, gmail_filter: dict[str, Any], query: str) -> bool:
+    """message_matches, with the failing filter named in any error."""
+    try:
+        return message_matches(message_id, query)
+    except GwsError as exc:
+        raise GwsError(f"filter {gmail_filter.get('id')} ({query}): {exc}") from exc
+
+
 def find_matching_filters(message_id: str, *, jobs: int) -> list[dict[str, Any]]:
     """Return every filter (criteria and action) matching the message, in API order."""
     logger.info(f"Looking up message {message_id}")
@@ -215,7 +226,10 @@ def find_matching_filters(message_id: str, *, jobs: int) -> list[dict[str, Any]]
     matches = []
     progress_interval = max(1, len(queries) // 10)
     try:
-        results = executor.map(lambda q: message_matches(message_id, q), queries)
+        results = executor.map(
+            lambda pair: filter_matches(message_id, *pair),
+            zip(searchable_filters, queries),
+        )
         # map yields in submission order, so progress can trail by up to `jobs`.
         for checked, (gmail_filter, matched) in enumerate(
             zip(searchable_filters, results), start=1
@@ -268,15 +282,19 @@ def main(argv: list[str] | None = None) -> int:
         level = logging.WARNING
     else:
         level = logging.INFO
-    logging.basicConfig(
-        level=level,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        **(
-            {"filename": args.log_file.expanduser().resolve(), "filemode": "a"}
-            if args.log_file
-            else {"stream": sys.stderr}
-        ),
-    )
+    try:
+        logging.basicConfig(
+            level=level,
+            format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+            **(
+                {"filename": args.log_file.expanduser().resolve(), "filemode": "a"}
+                if args.log_file
+                else {"stream": sys.stderr}
+            ),
+        )
+    except OSError as exc:
+        print(f"find-gmail-filter: cannot open log file: {exc}", file=sys.stderr)
+        return EXIT_ERROR
 
     message_id = args.message_id.strip().removeprefix("<").removesuffix(">")
     try:
